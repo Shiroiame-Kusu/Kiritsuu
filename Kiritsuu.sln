@@ -1,0 +1,24 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.5.2.0
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Kiritsuu", "Kiritsuu.csproj", "{7EDB95A0-8A63-AAA3-2B58-E9E890C4D4C0}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{7EDB95A0-8A63-AAA3-2B58-E9E890C4D4C0}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{7EDB95A0-8A63-AAA3-2B58-E9E890C4D4C0}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{7EDB95A0-8A63-AAA3-2B58-E9E890C4D4C0}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{7EDB95A0-8A63-AAA3-2B58-E9E890C4D4C0}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {002F7D07-8233-44C3-B006-E195549A93AA}
+	EndGlobalSection
+EndGlobal
