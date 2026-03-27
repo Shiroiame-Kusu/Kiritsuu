@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Runtime.CompilerServices;
 
 // 程序集标识
 [assembly: AssemblyTitle("Kiritsuu")]
@@ -26,3 +27,4 @@ using System.Runtime.InteropServices;
 // 程序集元数据
 [assembly: AssemblyMetadata("RepositoryUrl", "https://github.com/Hakuu/Kiritsuu")]
 [assembly: AssemblyMetadata("RepositoryType", "git")]
+[assembly: InternalsVisibleTo("Kiritsuu.Tests")]

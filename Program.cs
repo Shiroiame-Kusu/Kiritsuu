@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using Kiritsuu.Client;
 using Kiritsuu.Diagnostics;
 using Kiritsuu.RawTunnel;
+using Kiritsuu.RawTunnel.V2;
 using Kiritsuu.Server;
 using Kiritsuu.Utils;
 
@@ -174,24 +175,18 @@ internal static class Kiritsuu
         var targetEndPoint = ParseEndPoint(config.Target!);
         var localRawAddress = ParseAddress(config.LocalRawAddress ?? "0.0.0.0");
         var listenPort = config.RawListenPort > 0 ? config.RawListenPort : ParsePort(config.Listen!);
-        var workerCount = config.Workers <= 0 ? SocketFactory.GetWorkerCount() : config.Workers;
-        
-        // 启用 FEC 时强制使用单线程，避免多 worker 导致的乱序问题
-        if (config.FecDataShards > 0 && workerCount > 1)
-        {
-            Log.Info($"FEC enabled, forcing single worker (was {workerCount})");
-            workerCount = 1;
-        }
-        
         var psk = string.IsNullOrEmpty(config.Password) ? null : Auth.PskAuth.DeriveKey(config.Password);
 
         using var server = new RawTunnelServer(
             localRawAddress,
             listenPort,
             targetEndPoint,
-            config.FecDataShards,
+            config.FecMode,
+            config.OrderPolicy,
             TimeSpan.FromSeconds(config.SessionTimeout),
-            workerCount,
+            config.ReorderWindowMs,
+            config.BatchMicroseconds,
+            config.Persona,
             psk: psk
         );
 
@@ -204,15 +199,6 @@ internal static class Kiritsuu
         var serverRawEndPoint = ParseEndPoint(config.ServerAddress!);
         var localRawAddress = ParseAddress(config.LocalRawAddress ?? "0.0.0.0");
         var localRawPort = config.LocalRawPort > 0 ? config.LocalRawPort : (ushort)(30000 + Random.Shared.Next(1000));
-        var workerCount = config.Workers <= 0 ? SocketFactory.GetWorkerCount() : config.Workers;
-        
-        // 启用 FEC 时强制使用单线程，避免多 worker 导致的乱序问题
-        if (config.FecDataShards > 0 && workerCount > 1)
-        {
-            Log.Info($"FEC enabled, forcing single worker (was {workerCount})");
-            workerCount = 1;
-        }
-        
         var psk = string.IsNullOrEmpty(config.Password) ? null : Auth.PskAuth.DeriveKey(config.Password);
 
         using var client = new RawTunnelClient(
@@ -220,10 +206,13 @@ internal static class Kiritsuu
             serverRawEndPoint,
             localRawAddress,
             localRawPort,
-            config.FecDataShards,
+            config.FecMode,
+            config.OrderPolicy,
             TimeSpan.FromSeconds(config.SessionTimeout),
             TimeSpan.FromSeconds(config.HandshakeTimeout),
-            workerCount,
+            config.ReorderWindowMs,
+            config.BatchMicroseconds,
+            config.Persona,
             config.EnableMtuProbe,
             psk
         );
@@ -262,6 +251,7 @@ internal static class Kiritsuu
     private static Config? ParseArgs(string[] args)
     {
         var config = new Config();
+        var rawOverrides = RawConfigOverride.None;
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -321,7 +311,8 @@ internal static class Kiritsuu
 
                 case "--fec":
                     if (i + 1 >= args.Length) return null;
-                    config.FecDataShards = int.Parse(args[++i]);
+                    config.FecMode = ParseFecMode(args[++i]);
+                    rawOverrides |= RawConfigOverride.FecMode;
                     break;
 
                 case "--local-raw-addr":
@@ -344,8 +335,43 @@ internal static class Kiritsuu
                     config.HandshakeTimeout = int.Parse(args[++i]);
                     break;
 
+                case "--persona":
+                    if (i + 1 >= args.Length) return null;
+                    config.Persona = args[++i];
+                    rawOverrides |= RawConfigOverride.Persona;
+                    break;
+
+                case "--profile" or "--preset":
+                    if (i + 1 >= args.Length) return null;
+                    config.RawProfileName = args[++i];
+                    break;
+
+                case "--order-policy":
+                    if (i + 1 >= args.Length) return null;
+                    config.OrderPolicy = ParseOrderPolicy(args[++i]);
+                    rawOverrides |= RawConfigOverride.OrderPolicy;
+                    break;
+
+                case "--reorder-window-ms":
+                    if (i + 1 >= args.Length) return null;
+                    config.ReorderWindowMs = int.Parse(args[++i]);
+                    rawOverrides |= RawConfigOverride.ReorderWindow;
+                    break;
+
+                case "--batch-us":
+                    if (i + 1 >= args.Length) return null;
+                    config.BatchMicroseconds = int.Parse(args[++i]);
+                    rawOverrides |= RawConfigOverride.Batch;
+                    break;
+
+                case "--mtu-probe":
+                    config.EnableMtuProbe = true;
+                    rawOverrides |= RawConfigOverride.MtuProbe;
+                    break;
+
                 case "--no-mtu-probe":
                     config.EnableMtuProbe = false;
+                    rawOverrides |= RawConfigOverride.MtuProbe;
                     break;
 
                 case "-p" or "--password":
@@ -365,7 +391,66 @@ internal static class Kiritsuu
         if (!config.IsServer && config.ServerAddress == null)
             return null;
 
+        ApplyRawPreset(config, rawOverrides);
         return config;
+    }
+
+    private static RawFecMode ParseFecMode(string value)
+    {
+        if (string.Equals(value, "off", StringComparison.OrdinalIgnoreCase))
+            return RawFecMode.Off;
+
+        if (string.Equals(value, "auto", StringComparison.OrdinalIgnoreCase))
+            return RawFecMode.Auto;
+
+        if (value.StartsWith("fixed:", StringComparison.OrdinalIgnoreCase))
+            return RawFecMode.Fixed(int.Parse(value["fixed:".Length..]));
+
+        if (int.TryParse(value, out var legacyFixed))
+            return RawFecMode.Fixed(legacyFixed);
+
+        throw new ArgumentException($"Invalid --fec value: {value}");
+    }
+
+    private static RawOrderPolicy ParseOrderPolicy(string value)
+    {
+        if (string.Equals(value, "reorder", StringComparison.OrdinalIgnoreCase))
+            return RawOrderPolicy.Reorder;
+
+        if (string.Equals(value, "drop-late", StringComparison.OrdinalIgnoreCase))
+            return RawOrderPolicy.DropLate;
+
+        if (string.Equals(value, "pass-through", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(value, "passthrough", StringComparison.OrdinalIgnoreCase))
+            return RawOrderPolicy.PassThrough;
+
+        throw new ArgumentException($"Invalid --order-policy value: {value}");
+    }
+
+    private static void ApplyRawPreset(Config config, RawConfigOverride overrides)
+    {
+        if (!RawModePresetCatalog.TryGet(config.RawProfileName, out var preset))
+            throw new ArgumentException($"Invalid --profile value: {config.RawProfileName}");
+
+        config.RawProfileName = preset.Name;
+
+        if (!overrides.HasFlag(RawConfigOverride.Persona))
+            config.Persona = preset.Persona;
+
+        if (!overrides.HasFlag(RawConfigOverride.FecMode))
+            config.FecMode = preset.FecMode;
+
+        if (!overrides.HasFlag(RawConfigOverride.OrderPolicy))
+            config.OrderPolicy = preset.OrderPolicy;
+
+        if (!overrides.HasFlag(RawConfigOverride.ReorderWindow))
+            config.ReorderWindowMs = preset.ReorderWindowMs;
+
+        if (!overrides.HasFlag(RawConfigOverride.Batch))
+            config.BatchMicroseconds = preset.BatchMicroseconds;
+
+        if (!overrides.HasFlag(RawConfigOverride.MtuProbe))
+            config.EnableMtuProbe = preset.EnableMtuProbe;
     }
 
     private static IPEndPoint ParseEndPoint(string address)
@@ -453,25 +538,35 @@ internal static class Kiritsuu
                                           Default is Raw+FEC mode on Linux with root
 
             RAW TUNNEL OPTIONS (Linux only, requires root, default mode):
-                --fec <N>                 FEC data shards (default: 10, meaning 10+1 FEC)
-                                          Every N data packets generates 1 parity packet
+                --profile, --preset <n>   Built-in raw tuning preset (default: balanced)
+                                          balanced / min-latency / loss-tolerant / bulk
+                --persona <name>          Fake TCP persona (default: linux)
+                --fec <off|auto|fixed:N>  Raw v2 FEC mode (preset default applies)
+                                          auto adapts between 12+1 / 8+1 / 6+1
+                --order-policy <name>     Payload delivery policy: reorder / drop-late / pass-through
                 --local-raw-addr <addr>   Local raw socket bind address (default: 0.0.0.0)
                 --local-raw-port <port>   Local raw socket source port (client only, default: random)
                 --raw-listen-port <port>  Raw socket listen port (server only, default: same as -l)
                 --handshake-timeout <sec> Fake TCP handshake timeout (default: 10)
+                --reorder-window-ms <n>   Reorder hold window in milliseconds (preset default applies)
+                --batch-us <n>            Datagram batch flush interval in microseconds (preset default applies)
+                --mtu-probe               Enable MTU path discovery
                 --no-mtu-probe            Disable MTU path discovery (use default 1352 bytes payload)
                 -p, --password <pass>     PSK password for authentication (optional)
-                                          Both client and server must use the same password
+                                          Mixed into connId derivation when enabled
 
                 -h, --help                Show this help message
                 -v, --version             Show version
 
             EXAMPLES:
-                # Raw mode (default): Start server with FEC (10+1)
+                # Raw mode (default): Start server with adaptive FEC
                 sudo kiritsuu -s -l 0.0.0.0:9000 -t 127.0.0.1:1194
 
-                # Raw mode (default): Start client with FEC (10+1)
+                # Raw mode (default): Start client with Linux persona
                 sudo kiritsuu -c -l 0.0.0.0:1194 -r server.example.com:9000
+
+                # Raw mode: minimum latency preset
+                sudo kiritsuu -c -l 0.0.0.0:1194 -r server.example.com:9000 --profile min-latency
 
                 # TCP mode: Start server with auto workers
                 kiritsuu -s --tcp -l 0.0.0.0:9000 -t 127.0.0.1:1194 -w auto
@@ -479,21 +574,21 @@ internal static class Kiritsuu
                 # TCP mode: Start client
                 kiritsuu -c --tcp -l 0.0.0.0:1194 -r server.example.com:9000 -w auto
 
-                # Custom FEC shards (5+1 = 20% redundancy)
-                sudo kiritsuu -s -l 0.0.0.0:9000 -t 127.0.0.1:1194 --fec 5
+                # Fixed FEC profile (8+1)
+                sudo kiritsuu -s -l 0.0.0.0:9000 -t 127.0.0.1:1194 --fec fixed:8
 
             TOPOLOGY (Raw mode, default):
-                [UDP Client] <-> [Kiritsuu Client (UDP)] <-FakeTCP+FEC-> [Kiritsuu Server] <-> [UDP Server]
-                                                          (Raw Socket)
+                [UDP Client] <-> [Kiritsuu Client (UDP)] <-FakeTCP persona + RawTransport v2-> [Kiritsuu Server] <-> [UDP Server]
+                                                          (Raw Socket, ack bits, batching, FEC)
 
             TOPOLOGY (TCP mode):
                 [UDP Client] <-> [Kiritsuu Client (UDP)] <-TCP-> [Kiritsuu Server] <-> [UDP Server]
 
             RAW MODE NOTES:
                 - Requires root privileges for raw sockets
-                - Uses fake TCP packets to bypass firewalls and NAT
-                - FEC provides forward error correction (recover lost packets)
-                - No TCP congestion control = lower latency under packet loss
+                - Uses Linux-like fake TCP persona for outer packet camouflage
+                - Inner RawTransport v2 handles connId, ack bits, batching and FEC
+                - FEC provides forward error correction without TCP retransmission
                 - BPF filter is used for efficient kernel-level packet filtering
             """);
     }
@@ -512,7 +607,7 @@ internal static class Kiritsuu
 
         if (config.UseRawMode)
         {
-            Log.Info($"FEC: {config.FecDataShards}+1 (recovery rate: {100.0 / (config.FecDataShards + 1):F1}%)");
+            Log.Info($"Profile: {config.RawProfileName}, Persona: {config.Persona}, FEC: {FormatFecMode(config.FecMode)}, Order={FormatOrderPolicy(config.OrderPolicy)}, Reorder={config.ReorderWindowMs}ms, Batch={config.BatchMicroseconds}us, MTU Probe={(config.EnableMtuProbe ? "on" : "off")}");
         }
 
         Log.Debug($"Session timeout: {config.SessionTimeout}s, Heartbeat: {config.HeartbeatInterval}s");
@@ -525,6 +620,26 @@ internal static class Kiritsuu
             >= 1024 * 1024 => $"{bytes / (1024 * 1024)}MB",
             >= 1024 => $"{bytes / 1024}KB",
             _ => $"{bytes}B"
+        };
+    }
+
+    private static string FormatFecMode(RawFecMode mode)
+    {
+        return mode.Kind switch
+        {
+            RawFecModeKind.Off => "off",
+            RawFecModeKind.Fixed => $"fixed:{mode.FixedDataShards}",
+            _ => "auto"
+        };
+    }
+
+    private static string FormatOrderPolicy(RawOrderPolicy policy)
+    {
+        return policy switch
+        {
+            RawOrderPolicy.DropLate => "drop-late",
+            RawOrderPolicy.PassThrough => "pass-through",
+            _ => "reorder"
         };
     }
 
@@ -541,12 +656,29 @@ internal static class Kiritsuu
 
         // Raw Tunnel 选项
         public bool UseRawMode { get; set; } = true; // 默认使用 Raw 模式
-        public int FecDataShards { get; set; } = 10;
+        public string RawProfileName { get; set; } = RawModePresetCatalog.Default.Name;
+        public RawFecMode FecMode { get; set; } = RawModePresetCatalog.Default.FecMode;
         public string? LocalRawAddress { get; set; }
         public ushort LocalRawPort { get; set; }
         public ushort RawListenPort { get; set; }
         public int HandshakeTimeout { get; set; } = 10;
-        public bool EnableMtuProbe { get; set; } = true; // 默认启用 MTU 探测
+        public string Persona { get; set; } = RawModePresetCatalog.Default.Persona;
+        public RawOrderPolicy OrderPolicy { get; set; } = RawModePresetCatalog.Default.OrderPolicy;
+        public int ReorderWindowMs { get; set; } = RawModePresetCatalog.Default.ReorderWindowMs;
+        public int BatchMicroseconds { get; set; } = RawModePresetCatalog.Default.BatchMicroseconds;
+        public bool EnableMtuProbe { get; set; } = RawModePresetCatalog.Default.EnableMtuProbe;
         public string? Password { get; set; }  // PSK 密码，为 null 时不启用认证
+    }
+
+    [Flags]
+    private enum RawConfigOverride
+    {
+        None = 0,
+        Persona = 1 << 0,
+        FecMode = 1 << 1,
+        OrderPolicy = 1 << 2,
+        ReorderWindow = 1 << 3,
+        Batch = 1 << 4,
+        MtuProbe = 1 << 5
     }
 }

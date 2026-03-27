@@ -1,205 +1,317 @@
-# Kiritsuu - UDP over TCP Tunnel
+# Kiritsuu
 
-高性能 UDP over TCP 隧道工具，使用 C# .NET 10 Native AOT 构建。
+Kiritsuu 是一个 UDP 隧道工具，当前有两条运行路径：
 
-## 功能特性
+- `Raw v2`：默认模式。外层使用 Linux 风格 `FakeTCP` 拟态，内层使用版本化轻量传输层承载真实数据面。
+- `TCP fallback`：保留的兼容路径，使用普通 TCP 隧道。
 
-- 🚀 **高性能**: Native AOT 编译，零 GC 压力设计
-- 🔗 **多会话**: 支持多个并发 UDP 会话
-- 💓 **心跳保活**: 自动心跳检测，保持连接活跃
-- 🔄 **自动重连**: 客户端断线自动重连
-- 📊 **会话管理**: 自动清理过期会话
-- 🛡️ **可靠传输**: 基于 TCP 的可靠 UDP 数据传输
+当前项目重点在 `Raw v2`。如果你只看一个模式，优先看它。
+
+## 当前设计
+
+### Raw v2
+
+`Raw v2` 的核心不是“做一个真 TCP”，而是拆成两层：
+
+- 外层：`FakeTcpPersona`
+  - 负责 `SYN / SYN-ACK / ACK / PSH / ACK / FIN / RST`
+  - 维持 Linux 风格 TCP 选项、窗口、时间戳和 `seq/ack` 自洽
+  - 只承担伪装与外层窗口校验，不承担真正的可靠字节流语义
+- 内层：`RawTransportSession`
+  - 使用 `RawFrameHeaderV2`
+  - 通过 `connId + packetNumber + ackBase + ackBits32` 做会话隔离、去重、丢包估计和轻量确认
+  - 支持 batching、FEC、MTU probe、短乱序缓冲和不同交付策略
+
+### TCP fallback
+
+`--tcp` 模式保留原来的 TCP 隧道语义，适合作为兼容和兜底路径。它不使用 `FakeTCP`、raw socket 或 `RawFrameHeaderV2`。
+
+## 功能概览
+
+- 默认 `Raw v2`，`TCP fallback` 可切换
+- Linux + IPv4 `FakeTCP` 外层拟态
+- `connId` 会话隔离与串线保护
+- `ackBits32` 驱动的轻量确认与丢包估计
+- 批量聚合发送，降低 pps 与 syscall
+- `FEC` 支持 `off / auto / fixed:N`
+- 内置 raw 预设：`balanced / min-latency / loss-tolerant / bulk`
+- `order-policy` 可切换交付行为：`reorder / drop-late / pass-through`
+- MTU 探测与黑洞下调
+- 保留 TCP 模式多 worker、自动重连、心跳、会话清理
+
+## 限制与兼容性
+
+- `Raw v2` 目前限定为 Linux + IPv4。
+- `Raw v2` 通常需要 `root` 或等价的 raw socket 权限。
+- 旧 raw wire 协议已经废弃，旧 raw 端点不能和 `Raw v2` 互通。
+- `TCP fallback` 不受这个 wire protocol 变更影响。
 
 ## 架构
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                          Client Mode                             │
-├─────────────────────────────────────────────────────────────────┤
-│  [UDP App] ◄─► [Kiritsuu Client] ◄─TCP─► [Kiritsuu Server]      │
-└─────────────────────────────────────────────────────────────────┘
+### Raw v2
 
-┌─────────────────────────────────────────────────────────────────┐
-│                          Server Mode                             │
-├─────────────────────────────────────────────────────────────────┤
-│  [Kiritsuu Client] ◄─TCP─► [Kiritsuu Server] ◄─► [UDP Server]   │
-└─────────────────────────────────────────────────────────────────┘
+```text
+[UDP App]
+    |
+    v
+[Kiritsuu Client UDP Socket]
+    |
+    v
+[RawTransportSession]
+    |
+    v
+[FakeTcpPersona]
+    |
+    v
+========== Raw Socket / FakeTCP ==========
+    |
+    v
+[FakeTcpPersona]
+    |
+    v
+[RawTransportSession]
+    |
+    v
+[Kiritsuu Server UDP Socket] <-> [UDP Server]
 ```
 
-## 协议格式
+### TCP fallback
 
+```text
+[UDP App] <-> [Kiritsuu Client] <---- TCP ----> [Kiritsuu Server] <-> [UDP Server]
 ```
-┌──────────────┬──────────────┬──────────────┬──────────────────┐
-│ Length (2B)  │  Type (1B)   │ SessionID(4B)│   Payload (N)    │
-│  BigEndian   │              │  BigEndian   │                  │
-└──────────────┴──────────────┴──────────────┴──────────────────┘
 
-Type:
-  0x01 = Data          - UDP 数据帧
-  0x02 = Heartbeat     - 心跳请求
-  0x03 = HeartbeatAck  - 心跳响应
-  0x04 = SessionClose  - 会话关闭
+## Raw v2 协议概念
+
+外层是拟态 TCP，内层是固定头的 `RawFrameHeaderV2`：
+
+```text
+version | type | connId | packetNumber | ackBase | ackBits32 |
+sentTimestamp | fecGroupId | fecIndex | payloadLength | payload
 ```
+
+`type` 支持：
+
+- `Data`
+- `Parity`
+- `Ping`
+- `Pong`
+- `MtuProbe`
+- `MtuProbeAck`
+- `Close`
+- `Auth`
+
+数据面真正依赖的是 `packetNumber / ackBits32 / connId`，不是外层 TCP 的可靠传输语义。
 
 ## 编译
 
-### 调试版本
+### 调试构建
+
 ```bash
-dotnet build
+dotnet build Kiritsuu.sln
+```
+
+### 运行测试
+
+```bash
+dotnet run --project Kiritsuu.Tests/Kiritsuu.Tests.csproj
 ```
 
 ### Native AOT 发布
+
 ```bash
-# Linux x64
 dotnet publish -c Release -r linux-x64
-
-# Linux ARM64
-dotnet publish -c Release -r linux-arm64
-
-# Windows x64
-dotnet publish -c Release -r win-x64
-
-# macOS x64
-dotnet publish -c Release -r osx-x64
 ```
 
-## 使用方法
+项目当前 `.csproj` 默认 `RuntimeIdentifier` 是 `linux-x64`，因为 `Raw v2` 的目标平台就是 Linux。
 
-### 服务端模式
+## 快速开始
 
-在服务器上运行，监听 TCP 连接并将数据转发到目标 UDP 服务：
+### Raw v2 服务端
 
 ```bash
-kiritsuu -s -l 0.0.0.0:9000 -t 127.0.0.1:1194
+sudo kiritsuu -s -l 0.0.0.0:9000 -t 127.0.0.1:1194
 ```
 
-参数说明：
-- `-s` / `--server`: 服务端模式
-- `-l` / `--listen`: TCP 监听地址
-- `-t` / `--target`: 目标 UDP 地址
-
-### 客户端模式
-
-在客户端运行，监听本地 UDP 并通过 TCP 隧道转发：
+### Raw v2 客户端
 
 ```bash
-kiritsuu -c -l 0.0.0.0:1194 -r server.example.com:9000
+sudo kiritsuu -c -l 0.0.0.0:1194 -r server.example.com:9000
 ```
 
-参数说明：
-- `-c` / `--client`: 客户端模式
-- `-l` / `--listen`: 本地 UDP 监听地址
-- `-r` / `--remote`: 远程服务器 TCP 地址
-
-### 高级选项
+### TCP fallback 服务端
 
 ```bash
---session-timeout <秒>   会话超时时间 (默认: 300)
---heartbeat <秒>         心跳间隔 (默认: 30)
---reconnect <秒>         重连间隔 (默认: 5, 仅客户端)
+kiritsuu -s --tcp -l 0.0.0.0:9000 -t 127.0.0.1:1194
 ```
 
-## 典型使用场景
+### TCP fallback 客户端
 
-### 场景 1: OpenVPN UDP 隧道
-
-服务器端 (有公网IP):
 ```bash
-# OpenVPN 服务运行在 1194/UDP
-kiritsuu -s -l 0.0.0.0:443 -t 127.0.0.1:1194
+kiritsuu -c --tcp -l 0.0.0.0:1194 -r server.example.com:9000
 ```
 
-客户端:
-```bash
-# 本地 1194/UDP 转发到服务器
-kiritsuu -c -l 127.0.0.1:1194 -r server.com:443
+## 常用 Raw v2 参数
 
-# OpenVPN 客户端连接到本地
+```text
+--profile, --preset <name>   内置 raw 预设
+--persona <name>             外层 FakeTCP 人格，当前默认 linux
+--fec <off|auto|fixed:N>     FEC 模式
+--order-policy <name>        reorder / drop-late / pass-through
+--reorder-window-ms <n>      乱序等待窗口
+--batch-us <n>               批量 flush 间隔
+--mtu-probe                  启用 MTU 探测
+--no-mtu-probe               禁用 MTU 探测
+--local-raw-addr <addr>      本地 raw bind 地址
+--local-raw-port <port>      客户端本地 raw 端口
+--raw-listen-port <port>     服务端 raw 监听端口
+--handshake-timeout <sec>    FakeTCP 握手超时
+-p, --password <pass>        PSK，可选
+```
+
+完整参数以 `kiritsuu --help` 为准。
+
+## 内置预设
+
+| 预设 | 目标 | FEC | Order Policy | Reorder | Batch | MTU Probe |
+| --- | --- | --- | --- | ---: | ---: | --- |
+| `balanced` | 默认平衡配置 | `auto` | `reorder` | `4ms` | `1000us` | on |
+| `min-latency` | 最小延迟优先 | `off` | `drop-late` | `0ms` | `0us` | off |
+| `loss-tolerant` | 丢包容忍优先 | `fixed:6` | `reorder` | `8ms` | `1000us` | on |
+| `bulk` | 吞吐/打包更积极 | `fixed:12` | `reorder` | `6ms` | `2000us` | on |
+
+说明：
+
+- 预设先应用，再允许你用显式参数覆盖。
+- `--profile min-latency --fec fixed:8` 是合法的，最终以显式参数为准。
+
+## order-policy 说明
+
+### `reorder`
+
+默认模式。对短时间乱序做等待和重排，到时或溢出再释放。
+
+适合：
+
+- 想降低 UDP 抖动
+- 想让 `FEC` 更有机会补到缺口
+- 可以接受几毫秒附加延迟
+
+### `drop-late`
+
+不等待缺口，保证交付单调，晚到包直接丢。
+
+适合：
+
+- 目标是最小延迟
+- 不想让后到包把应用层顺序拉回去
+- 能接受“把乱序转成丢包”
+
+### `pass-through`
+
+完全不等也不单调约束，包一到就交付。
+
+适合：
+
+- 应用层自己能处理乱序
+- 只想把本地缓存和等待压到最低
+
+## 延迟调优
+
+### 最小延迟
+
+直接用内置预设：
+
+```bash
+sudo kiritsuu -c -l 0.0.0.0:1194 -r server.example.com:9000 --profile min-latency
+```
+
+它等价于一组低延迟取舍：
+
+- `--fec off`
+- `--order-policy drop-late`
+- `--reorder-window-ms 0`
+- `--batch-us 0`
+- `--no-mtu-probe`
+
+这个模式的目标是尽快穿过去，不保证对乱序最友好。链路上的乱序更可能直接表现成丢包。
+
+### 平衡模式
+
+如果公网链路有轻微丢包或轻度乱序，推荐先从默认预设开始：
+
+```bash
+sudo kiritsuu -c -l 0.0.0.0:1194 -r server.example.com:9000 --profile balanced
+```
+
+### 显式覆盖示例
+
+```bash
+sudo kiritsuu -c \
+  -l 0.0.0.0:1194 \
+  -r server.example.com:9000 \
+  --profile min-latency \
+  --mtu-probe \
+  --fec fixed:8
+```
+
+## 典型场景
+
+### OpenVPN / UDP 服务端口伪装
+
+服务端：
+
+```bash
+sudo kiritsuu -s -l 0.0.0.0:443 -t 127.0.0.1:1194 --profile balanced
+```
+
+客户端：
+
+```bash
+sudo kiritsuu -c -l 127.0.0.1:1194 -r server.com:443 --profile balanced
+
 openvpn --remote 127.0.0.1 1194 udp ...
 ```
 
-### 场景 2: WireGuard 隧道
+### WireGuard 最小延迟优先
 
-服务器端:
+服务端：
+
 ```bash
-kiritsuu -s -l 0.0.0.0:443 -t 127.0.0.1:51820
+sudo kiritsuu -s -l 0.0.0.0:443 -t 127.0.0.1:51820 --profile min-latency
 ```
 
-客户端:
+客户端：
+
 ```bash
-kiritsuu -c -l 127.0.0.1:51820 -r server.com:443
+sudo kiritsuu -c -l 127.0.0.1:51820 -r server.com:443 --profile min-latency
 ```
 
-## 模块结构
+## 项目结构
 
-```
-Kiritsuu/
-├── Protocol/
-│   ├── Frame.cs           # 帧结构与编解码
-│   └── FrameType.cs       # 帧类型枚举
-├── Session/
-│   ├── UdpSession.cs      # UDP 会话封装
-│   └── SessionManager.cs  # 会话生命周期管理
-├── Transport/
-│   ├── TcpConnection.cs   # TCP 连接封装 (Pipeline)
-│   └── ConnectionPool.cs  # 连接池
-├── Client/
-│   └── TunnelClient.cs    # 客户端主逻辑
-├── Server/
-│   └── TunnelServer.cs    # 服务端主逻辑
-├── Memory/
-│   └── BufferPool.cs      # 内存池
-├── Diagnostics/
-│   ├── Statistics.cs      # 统计信息
-│   └── Log.cs             # 日志
-├── Utils/
-│   ├── GracefulShutdown.cs # 优雅关闭
-│   └── Helpers.cs         # 辅助工具
-└── Program.cs             # 入口点
+```text
+Auth/                  PSK 与认证辅助
+Client/                TCP fallback 客户端
+Server/                TCP fallback 服务端
+Transport/             TCP fallback 传输层
+Session/               TCP fallback 会话管理
+Protocol/              TCP fallback 帧协议
+RawTunnel/
+  FakeTcp/             外层 FakeTCP persona 与状态机
+  Raw/                 raw socket 与 BPF 相关
+  V2/                  Raw v2 头、会话、FEC、ACK、重排
+Kiritsuu.Tests/        轻量测试项目
+Program.cs             CLI 入口与模式切换
 ```
 
-## 性能优化
+## 运行建议
 
-1. **零拷贝**: 使用 `Span<T>` 和 `Memory<T>` 减少内存拷贝
-2. **Pipeline**: 使用 `System.IO.Pipelines` 高效处理 TCP 流
-3. **对象池**: `ArrayPool<byte>` 复用缓冲区
-4. **无反射**: 完全兼容 Native AOT
-5. **异步 I/O**: 全异步设计，高效利用线程
-
-## MTU 计算
-
-协议开销计算：
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                        协议封装开销                              │
-├─────────────────────────────────────────────────────────────────┤
-│  Kiritsuu Frame Header:  7 bytes (Length 2B + Type 1B + SID 4B) │
-│  TCP Header:            20 bytes (无选项)                        │
-│  IP Header:             20 bytes (IPv4) / 40 bytes (IPv6)       │
-└─────────────────────────────────────────────────────────────────┘
-```
-
-### 常见 MTU 配置
-
-| 网络环境 | 链路MTU | 可用UDP载荷 (IPv4) | 可用UDP载荷 (IPv6) |
-|----------|---------|--------------------:|--------------------:|
-| 以太网   | 1500    | 1453 bytes         | 1433 bytes         |
-| PPPoE    | 1492    | 1445 bytes         | 1425 bytes         |
-| VPN隧道  | 1400    | 1353 bytes         | 1333 bytes         |
-
-### 计算公式
-
-```
-可用UDP载荷 = 链路MTU - IP头(20/40) - TCP头(20) - Kiritsuu头(7)
-
-示例 (1500 MTU, IPv4):
-  1500 - 20 - 20 - 7 = 1453 bytes
-```
-
-> **建议**: 对于 OpenVPN/WireGuard 等 VPN 应用，建议设置其 MTU 为上表中的可用载荷值，避免分片。
+- raw 模式优先使用真实公网 IPv4。
+- raw 模式下客户端和服务端都应同时升级到同一代 wire protocol。
+- 如果目标是最低延迟，优先 `min-latency`，再按需一点点加功能。
+- 如果目标是更稳的公网可用性，优先 `balanced` 或 `loss-tolerant`。
+- 如果遇到中间盒或路径 MTU 问题，先观察 `--mtu-probe` 开关的差异。
 
 ## 许可证
 
-GPLv3 License
+GPLv3

@@ -27,4 +27,10 @@
         <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
     </PropertyGroup>
 
+    <ItemGroup>
+        <Compile Remove="Kiritsuu.Tests/**/*.cs" />
+        <EmbeddedResource Remove="Kiritsuu.Tests/**/*" />
+        <None Remove="Kiritsuu.Tests/**/*" />
+    </ItemGroup>
+
 </Project>
